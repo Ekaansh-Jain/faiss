@@ -570,6 +570,10 @@ SQDistanceComputer* select_distance_computer_body(
                     d, new_dc);
 
         case ScalarQuantizer::QT_bf16:
+            if constexpr (DistanceComputerBF16Dot<Sim, SL2>::available) {
+                return new DistanceComputerBF16Dot<Sim, SL2>(
+                        static_cast<int>(d), trained);
+            }
             return with_float16_dc_template<QuantizerBF16<SL2>, Sim, SL2>(
                     d, new_dc);
 
@@ -780,6 +784,11 @@ InvertedListScanner* sq_select_InvertedListScanner<THE_LEVEL_TO_DISPATCH>(
                         Similarity,
                         SL2>(d, scan);
             case ScalarQuantizer::QT_bf16:
+                if constexpr (DistanceComputerBF16Dot<Similarity, SL2>::
+                                      available) {
+                    return scan.template
+                    operator()<DistanceComputerBF16Dot<Similarity, SL2>>();
+                }
                 return with_float16_dc_template<
                         QuantizerBF16<SL2>,
                         Similarity,
