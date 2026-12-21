@@ -232,13 +232,23 @@ binary_func(const U& a, const U& b) {
     return {a, b};
 }
 
-static inline uint16_t vmovmask_u8(const uint8x16_t& v) {
-    uint8_t d[16];
-    const auto v2 = vreinterpretq_u16_u8(vshrq_n_u8(v, 7));
-    const auto v3 = vreinterpretq_u32_u16(vsraq_n_u16(v2, v2, 7));
-    const auto v4 = vreinterpretq_u64_u32(vsraq_n_u32(v3, v3, 14));
-    vst1q_u8(d, vreinterpretq_u8_u64(vsraq_n_u64(v4, v4, 28)));
-    return d[0] | static_cast<uint16_t>(d[8]) << 8u;
+// Bit i of the result is set if byte i of lo:hi is 0xFF. Every byte must be
+// 0x00 or 0xFF. The bytes keep their bit weight after the AND, so three
+// pairwise additions pack the 32 bits without a store to memory.
+static inline uint32_t movemask_bytes_u8x2(uint8x16_t lo, uint8x16_t hi) {
+    const uint8x16_t weights = {
+            1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    uint8x16_t sum = vpaddq_u8(vandq_u8(lo, weights), vandq_u8(hi, weights));
+    sum = vpaddq_u8(sum, sum);
+    sum = vpaddq_u8(sum, sum);
+    return vgetq_lane_u32(vreinterpretq_u32_u8(sum), 0);
+}
+
+// Bit i of the result is the most significant bit of byte i of lo:hi.
+static inline uint32_t movemask_msb_u8x2(uint8x16_t lo, uint8x16_t hi) {
+    return movemask_bytes_u8x2(
+            vcltzq_s8(vreinterpretq_s8_u8(lo)),
+            vcltzq_s8(vreinterpretq_s8_u8(hi)));
 }
 
 template <uint16x8_t (*F)(uint16x8_t, uint16x8_t)>
@@ -248,11 +258,9 @@ static inline uint32_t cmp_xe32(
         const uint16x8x2_t& thr) {
     const auto d0_thr = detail::simdlib::binary_func(d0, thr).call<F>();
     const auto d1_thr = detail::simdlib::binary_func(d1, thr).call<F>();
-    const auto d0_mask = vmovmask_u8(
-            vmovn_high_u16(vmovn_u16(d0_thr.val[0]), d0_thr.val[1]));
-    const auto d1_mask = vmovmask_u8(
+    return movemask_bytes_u8x2(
+            vmovn_high_u16(vmovn_u16(d0_thr.val[0]), d0_thr.val[1]),
             vmovn_high_u16(vmovn_u16(d1_thr.val[0]), d1_thr.val[1]));
-    return d0_mask | static_cast<uint32_t>(d1_mask) << 16;
 }
 
 template <std::uint8_t Shift>
@@ -607,12 +615,19 @@ struct simd16uint16_tpl<SIMDLevel::ARM_NEON> {
     uint32_t ge_mask(const simd16uint16_tpl& thresh) const {
         const auto input = detail::simdlib::binary_func(data, thresh.data)
                                    .call<&vcgeq_u16>();
+        // Lane i keeps bits 2i and 2i + 1. The bits do not overlap, so the
+        // horizontal sum is their OR.
         const auto vmovmask_u16 = [](uint16x8_t v) -> uint16_t {
-            uint16_t d[8];
-            const auto v2 = vreinterpretq_u32_u16(vshrq_n_u16(v, 14));
-            const auto v3 = vreinterpretq_u64_u32(vsraq_n_u32(v2, v2, 14));
-            vst1q_u16(d, vreinterpretq_u16_u64(vsraq_n_u64(v3, v3, 28)));
-            return d[0] | d[4] << 8u;
+            const uint16x8_t weights = {
+                    0x0003,
+                    0x000c,
+                    0x0030,
+                    0x00c0,
+                    0x0300,
+                    0x0c00,
+                    0x3000,
+                    0xc000};
+            return vaddvq_u16(vandq_u16(v, weights));
         };
         return static_cast<uint32_t>(vmovmask_u16(input.val[1])) << 16u |
                 vmovmask_u16(input.val[0]);
@@ -919,9 +934,7 @@ inline simd32uint8_tpl<SIMDLevel::ARM_NEON> uint16_to_uint8_saturate(
 
 /// get most significant bit of each byte
 inline uint32_t get_MSBs(const simd32uint8_tpl<SIMDLevel::ARM_NEON>& a) {
-    using detail::simdlib::vmovmask_u8;
-    return vmovmask_u8(a.data.val[0]) |
-            static_cast<uint32_t>(vmovmask_u8(a.data.val[1])) << 16u;
+    return detail::simdlib::movemask_msb_u8x2(a.data.val[0], a.data.val[1]);
 }
 
 /// use MSB of each byte of mask to select a byte between a and b
