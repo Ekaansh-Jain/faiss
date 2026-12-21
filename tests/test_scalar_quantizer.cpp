@@ -14,6 +14,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <faiss/IndexFlat.h>
@@ -1299,9 +1300,8 @@ void check_bf16_dot_selected(
 }
 
 // The L2 distance computer expands ||q - c||^2 = ||q||^2 + ||c||^2 - 2 <q, c>.
-// It sums ||q||^2 like ||c||^2, so a query that encodes to the code is at
-// distance exactly 0, and it clamps near-duplicates whose expansion rounds
-// below 0.
+// A query that encodes to the code is at distance exactly 0, and a
+// near-duplicate is at a distance of at least 0.
 void check_bf16_dot_l2_exact_match(
         faiss::SIMDLevel level,
         const std::vector<size_t>& dims) {
@@ -1348,6 +1348,58 @@ void check_bf16_dot_l2_exact_match(
                             0.0f);
                 }
             }
+        }
+    }
+}
+
+// If the expansion is not accurate, the L2 distance computer sums the squared
+// differences. All the values below are exact in bf16 and in the sum.
+// - Near-duplicate: q and c differ by 2^-13 in one component, so the distance
+//   is 2^-26. The expansion loses it, because ||q||^2 >= 1.
+// - Large components: the square of the shared component 2^65 is larger than
+//   the maximum float, so the expansion is NaN. The distance is 1.
+void check_bf16_dot_l2_cancellation(
+        faiss::SIMDLevel level,
+        const std::vector<size_t>& dims) {
+    ScopedSIMDLevel scoped(level);
+    for (size_t d : dims) {
+        std::vector<float> near_q(d, 1.0f), near_c(d, 1.0f);
+        near_q[0] = 0;
+        near_c[0] = std::ldexp(1.0f, -13);
+        std::vector<float> large_q(d, 0.0f), large_c(d, 0.0f);
+        large_q[0] = large_c[0] = std::ldexp(1.0f, 65);
+        large_c[1] = 1;
+        for (const auto& [q, c, expected] :
+             {std::make_tuple(near_q, near_c, std::ldexp(1.0f, -26)),
+              std::make_tuple(large_q, large_c, 1.0f)}) {
+            SCOPED_TRACE(
+                    testing::Message()
+                    << "d=" << d << " expected=" << expected);
+            faiss::ScalarQuantizer sq(d, faiss::ScalarQuantizer::QT_bf16);
+            std::vector<uint8_t> codes(sq.code_size * 2);
+            sq.compute_codes(q.data(), codes.data(), 1);
+            sq.compute_codes(c.data(), codes.data() + sq.code_size, 1);
+            std::unique_ptr<faiss::ScalarQuantizer::SQDistanceComputer> dc(
+                    sq.get_distance_computer(faiss::METRIC_L2));
+            ASSERT_NE(dc, nullptr);
+            dc->codes = codes.data();
+            dc->code_size = sq.code_size;
+            dc->set_query(q.data());
+
+            const uint8_t* code = codes.data() + sq.code_size;
+            std::vector<float> batch(4);
+            dc->query_to_codes_batch_4(
+                    code,
+                    code,
+                    code,
+                    code,
+                    batch[0],
+                    batch[1],
+                    batch[2],
+                    batch[3]);
+            EXPECT_EQ(dc->query_to_code(code), expected);
+            EXPECT_EQ(batch, std::vector<float>(4, expected));
+            EXPECT_EQ(dc->symmetric_dis(0, 1), expected);
         }
     }
 }
@@ -1477,4 +1529,23 @@ TEST(ScalarQuantizer, SVEBF16Search) {
 TEST(ScalarQuantizer, NEONBF16Search) {
     SKIP_WITHOUT_NEON_BF16_DOT();
     check_bf16_dot_search(faiss::SIMDLevel::ARM_NEON, 64);
+}
+
+TEST(ScalarQuantizer, SVEBF16L2Cancellation) {
+    SKIP_WITHOUT_SVE_BF16();
+    check_bf16_dot_l2_cancellation(
+            faiss::SIMDLevel::ARM_SVE_BF16, {7, 33, 64, 768});
+}
+
+TEST(ScalarQuantizer, NEONBF16L2Cancellation) {
+    SKIP_WITHOUT_NEON_BF16_DOT();
+    check_bf16_dot_l2_cancellation(faiss::SIMDLevel::ARM_NEON, {8, 64, 768});
+}
+
+TEST(ScalarQuantizer, SPRBF16L2Cancellation) {
+    if (!faiss::SIMDConfig::is_simd_level_available(
+                faiss::SIMDLevel::AVX512_SPR)) {
+        GTEST_SKIP() << "AVX512_SPR not available on this machine";
+    }
+    check_bf16_dot_l2_cancellation(faiss::SIMDLevel::AVX512_SPR, {16, 32, 768});
 }
